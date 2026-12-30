@@ -2,6 +2,8 @@ import * as THREE from 'three';
 import { buildModel, applyPose, toon, outline } from './model.js';
 import { BASE, P, POSES, MOVES, CANCEL, sample } from './anim.js';
 import { STAGES, ARENA, buildStage } from './stages.js';
+import { B, sample as sampleInput, endSample, touchSet, onKeys, pads, padFor, padNav, rumble } from './input.js';
+import { createLink } from './net.js';
 
 const $ = id => document.getElementById(id);
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
@@ -69,12 +71,12 @@ function blend(f, target, t) {
 function makeFighter(c, side, alt) {
   const m = buildModel(c, alt);
   scene.add(m.root);
-  return { c, m, side, from: P({}), tr: null, x: side ? 1.4 : -1.4, z: 0, y: 0, vy: 0, vx: 0, vz: 0, ang: side ? Math.PI : 0,
+  return { c, m, side, from: P({}), tr: null, prev: 0, clk: 0, tapF: {}, downF: {}, x: side ? 1.4 : -1.4, z: 0, y: 0, vy: 0, vx: 0, vz: 0, ang: side ? Math.PI : 0,
     hp: c.hp, state: 'idle', t: 0, move: null, landed: false, queued: null, stun: 0, combo: 0, comboDmg: 0,
     pose: P({}), vel: {}, meter: 30, flash: 0, rageUsed: false, walk: 0,
     in: { dir: 0, crouch: false, jump: false, block: false } };
 }
-let F = [], game = { mode: 'menu', p1: 0, p2: 1, diff: 1, practice: false };
+let F = [], game = { mode: 'menu', p1: 0, p2: 1, diff: 1, practice: false, duo: false };
 const fx = [];
 let shake = 0, hitstop = 0, slow = 0, focus = null, ticks = 0;
 
@@ -202,6 +204,7 @@ function applyHit(a, d, mv, c, s, hx, hy, hz, unblockable) {
   burst(hx, hy, hz, mv.el ? EL[mv.el].a : 0xffffff, big ? 1.5 : 1);
   hitstop = big ? 9 : 5; shake = big ? .14 : .05;
   if (navigator.vibrate) navigator.vibrate(big ? 40 : 15);
+  for (const i of [0, 1]) if (!online.on || i === online.me) for (const p of padFor(online.on ? 0 : i, game.duo)) rumble(p, big);
   d.flash = 6; d.move = null; d.queued = null;
   for (const k of ['lean', 'head', 'twist']) d.vel[k] = (d.vel[k] || 0) + (k === 'twist' ? (Math.random() - .5) * .5 : .17);
 
@@ -619,8 +622,9 @@ function spawn() {
   F.forEach(f => { scene.remove(f.m.root); if (f.tr) { scene.remove(f.tr.m); f.tr.m.geometry.dispose(); } });
   F = [makeFighter(ROSTER[game.p1], 0), makeFighter(ROSTER[game.p2], 1, game.p1 === game.p2)];
   fx.forEach(p => scene.remove(p.m)); fx.length = 0; clearShots();
-  document.querySelector('[data-b=power]').textContent = EL[ROSTER[game.p1].el].label;
-  $('n1').textContent = ROSTER[game.p1].name; $('n2').textContent = ROSTER[game.p2].name + (game.practice ? '' : ' · CPU');
+  const tag = i => online.on ? (i === online.me ? ' · YOU' : ' · FRIEND') : game.duo ? ' · P' + (i + 1) : i && !game.practice ? ' · CPU' : '';
+  $('n1').textContent = ROSTER[game.p1].name + tag(0); $('n2').textContent = ROSTER[game.p2].name + tag(1);
+  document.querySelector('[data-b=power]').textContent = EL[ROSTER[online.on && online.me ? game.p2 : game.p1].el].label;
 }
 function startRound() {
   focus = null; spawn(); clock = 60 * 60; game.mode = 'intro'; hitstop = slow = 0;
@@ -628,7 +632,8 @@ function startRound() {
   later(1100, () => { banner('FIGHT!', 600); sfx.bell(); game.mode = 'fight'; });
   drawPips();
 }
-function startMatch() { setStage(stagePick === 0 ? STAGES[Math.random() * STAGES.length | 0].id : STAGES[stagePick - 1].id); timers = []; round = 1; wins = [0, 0]; show(null); startRound(); }
+const pickStage = () => stagePick === 0 ? STAGES[Math.random() * STAGES.length | 0].id : STAGES[stagePick - 1].id;
+function startMatch(id) { setStage(id || pickStage()); paused = false; timers = []; round = 1; wins = [0, 0]; show(null); startRound(); }
 function endRound(w) {
   if (game.mode !== 'fight') return;
   game.mode = 'ko';
@@ -641,7 +646,8 @@ function endRound(w) {
   later(3200, () => {
     if (wins[0] >= 2 || wins[1] >= 2) {
       game.mode = 'over';
-      $('result').textContent = wins[0] >= 2 ? 'YOU WIN!' : 'YOU LOSE';
+      const w = wins[0] >= 2 ? 0 : 1;
+      $('result').textContent = game.duo && !online.on ? 'PLAYER ' + (w + 1) + ' WINS!' : w === (online.on ? online.me : 0) ? 'YOU WIN!' : 'YOU LOSE';
       show('over');
     } else { round++; startRound(); }
   });
@@ -659,7 +665,7 @@ function hud() {
     const en = $('e' + n);
     en.style.width = f.meter + '%'; en.style.background = '#' + EL[f.c.el].a.toString(16).padStart(6, '0');
     en.parentNode.classList.toggle('full', f.meter >= 100);
-    if (i === 0) document.querySelector('[data-b=power]').classList.toggle('full', f.meter >= 100);
+    if (i === (online.on ? online.me : 0)) document.querySelector('[data-b=power]').classList.toggle('full', f.meter >= 100);
     const cb = $('cb' + n);
     cb.textContent = f.combo > 1 && f.comboShow ? f.combo + ' HITS · ' + f.comboDmg : '';
   });
@@ -690,32 +696,130 @@ function updateCamera() {
 }
 
 /* ---------- loop ---------- */
-function step() {
+/* turn one frame of button bits into fighter actions. identical on both computers in online play */
+function applyInput(f, m) {
+  const pressed = m & ~f.prev, released = f.prev & ~m, fwdBit = f.side ? B.l : B.r, backBit = f.side ? B.r : B.l;
+  f.prev = m; f.clk++;
+  const dir = (m & fwdBit ? 1 : 0) - (m & backBit ? 1 : 0);
+  for (const k of ['l', 'r', 'u', 'd']) if (pressed & B[k]) f.downF[k] = f.clk;
+  f.in.dir = dir;
+  f.in.jump = !!(m & B.u) && f.clk - f.downF.u >= 10;
+  f.in.crouch = !!(m & B.d) && (f.clk - f.downF.d >= 5 || !!(m & B.guard));
+  f.in.guard = !!(m & B.guard);
+  f.in.block = f.in.guard || dir < 0;
+  if (game.mode !== 'fight') return;
+  for (const k of ['l', 'r']) if (pressed & B[k]) {
+    if (f.clk - (f.tapF[k] ?? -99) < 16) dash(f, B[k] === fwdBit ? 1 : -1);
+    f.tapF[k] = f.clk;
+  }
+  for (const k of ['u', 'd']) if (released & B[k] && f.clk - f.downF[k] < 10) sidestep(f, (k === 'u' ? -1 : 1) * (f.side ? -1 : 1));
+  if (pressed & B.guard) vanish(f);
+  for (const b of ['lp', 'rp', 'lk', 'rk', 'throw', 'power']) if (pressed & B[b]) press(f, b);
+}
+/* masks = [p1, p2]; p2 is null when the CPU plays */
+function step(masks) {
   for (let i = timers.length - 1; i >= 0; i--) if (--timers[i].n <= 0) timers.splice(i, 1)[0].fn();
   if (!F.length) return;
   stage.update(++ticks);
   updateFx();
+  if (masks) { applyInput(F[0], masks[0]); if (masks[1] !== null) applyInput(F[1], masks[1]); }
   if (hitstop > 0) { hitstop--; return; }
   if (slow > 0) { slow--; if (slow % 3) return; }
   if (game.mode === 'fight') {
-    cpu();
+    if (!game.duo) cpu();
     if (!game.practice && --clock <= 0) {
       const a = F[0].hp / F[0].c.hp, b = F[1].hp / F[1].c.hp;
       endRound(a === b ? -1 : a > b ? 0 : 1);
     }
-  } else for (const f of F) Object.assign(f.in, { dir: 0, block: false, crouch: false, jump: false });
-  if (game.mode === 'fight') readInput();
+  } else for (const f of F) Object.assign(f.in, { dir: 0, block: false, crouch: false, jump: false, guard: false });
   update(F[0]); update(F[1]); separate(); updateShots();
   F.forEach(limbFx);
 }
+const playing = () => game.mode === 'fight' || game.mode === 'intro' || game.mode === 'ko';
+
+/* ---------- online lockstep ---------- */
+const online = { on: false, me: 0, match: 0, frame: 0, sent: 0, delay: 4, inbox: [new Map(), new Map()], stall: 0, host: false, ready: false };
+let friend = 0;
+const link = createLink({
+  status: t => $('netmsg').textContent = t,
+  code: c => { $('roomcode').textContent = c; $('share').hidden = false; },
+  open: () => { $('netmsg').textContent = 'Connected! Starting…'; if (!online.host) link.send({ t: 'hello', p: game.p1 }); },
+  data: m => {
+    if (m.t === 'hello' && online.host) { friend = m.p | 0; setTimeout(hostStart, 700); }
+    else if (m.t === 'start' && !online.host) beginOnline(m);
+    else if (m.t === 'in' && m.match >= online.match) { if (m.match === online.match) online.inbox[1 - online.me].set(m.n, m.m); }
+    else if (m.t === 'again' && online.host && game.mode === 'over') hostStart();
+    else if (m.t === 'sync' && !online.host && m.match === online.match) { online.theirs.set(m.n, m.s); correct(); }
+    else if (m.t === 'bye') leaveOnline('Your friend left the match.');
+  },
+  lost: () => leaveOnline('Connection to your friend was lost.'),
+});
+function hostStart() {
+  if (!link.open) return;
+  const delay = Math.max(3, Math.min(14, Math.ceil((link.rtt || 100) / 2 / 16.67) + 2));
+  const msg = { t: 'start', match: online.match + 1, p1: game.p1, p2: friend, stage: pickStage(), delay };
+  link.send(msg); beginOnline(msg);
+}
+function beginOnline(m) {
+  Object.assign(online, { on: true, me: online.host ? 0 : 1, match: m.match, frame: 0, sent: m.delay, delay: m.delay, stall: 0 });
+  online.inbox = [new Map(), new Map()]; online.mine = new Map(); online.theirs = new Map();
+  for (let n = 0; n < m.delay; n++) { online.inbox[0].set(n, 0); online.inbox[1].set(n, 0); }
+  game.duo = true; game.practice = false; game.p1 = m.p1; game.p2 = m.p2; acc = 0;
+  startMatch(m.stage);
+}
+function netTick() {
+  if (online.sent <= online.frame + online.delay) {
+    const n = online.sent++, mask = sampleInput(0, false); endSample();
+    online.inbox[online.me].set(n, mask); link.send({ t: 'in', match: online.match, n, m: mask });
+  }
+  const a = online.inbox[0].get(online.frame), b = online.inbox[1].get(online.frame);
+  if (a === undefined || b === undefined) { if (++online.stall === 45) banner('WAITING FOR FRIEND…', 1500); return false; }
+  online.stall = 0;
+  online.inbox[0].delete(online.frame); online.inbox[1].delete(online.frame); online.frame++;
+  step([a, b]);
+  settle();
+  return true;
+}
+/* keep the two games identical even across different browsers: round off tiny maths differences,
+   and every half second let the guest take the host's numbers */
+function settle() {
+  for (const f of F) for (const k of ['x', 'y', 'z', 'ang', 'vx', 'vy', 'vz', 'hp', 'meter']) f[k] = Math.round(f[k] * 1e4) / 1e4;
+  if (online.frame % 30) return;
+  const now = F.map(f => [f.x, f.z, f.hp, f.meter]);
+  if (online.me === 0) link.send({ t: 'sync', match: online.match, n: online.frame, s: now });
+  else { online.mine.set(online.frame, now); correct(); }
+}
+function correct() {
+  for (const [n, theirs] of online.theirs) {
+    const mine = online.mine.get(n);
+    if (!mine) continue;
+    F.forEach((f, i) => ['x', 'z', 'hp', 'meter'].forEach((k, j) => { f[k] += theirs[i][j] - mine[i][j]; }));
+    for (const later of online.mine) if (later[0] > n) later[1].forEach((v, i) => v.forEach((_, j) => { v[j] += theirs[i][j] - mine[i][j]; }));
+    online.theirs.delete(n); online.mine.delete(n);
+  }
+}
+function leaveOnline(msg) {
+  const was = online.on || !$('online').hidden;
+  online.on = false; online.host = false; link.close();
+  if (!was) return;
+  if (game.mode !== 'menu') { timers = []; wins = [0, 0]; preview(); }
+  show('online'); $('roomcode').textContent = ''; $('share').hidden = true; $('netmsg').textContent = msg || '';
+}
+
 let last = performance.now(), acc = 0, paused = false;
+const coarse = matchMedia('(pointer:coarse)').matches;
 function frame(now) {
   requestAnimationFrame(frame);
   let dt = Math.min(100, now - last); last = now;
   if (Math.abs(dt - 16.67) < 4) dt = 16.67; // steady 60 fps: no doubled or skipped frames
   acc += dt;
-  const portrait = innerHeight > innerWidth;
-  while (acc >= 16.6) { if (!paused && !portrait) step(); acc = Math.max(0, acc - 16.67); }
+  const portrait = coarse && innerHeight > innerWidth;
+  menuPad();
+  while (acc >= 16.6) {
+    acc = Math.max(0, acc - 16.67);
+    if (online.on) { if (game.mode !== 'over' && game.mode !== 'menu' && !netTick()) { acc = 0; break; } if (game.mode === 'over') { stage.update(++ticks); updateFx(); endSample(); } }
+    else if (!paused && !portrait) { const m = playing() ? [sampleInput(0, game.duo), game.duo ? sampleInput(1, true) : null] : null; endSample(); step(m); }
+  }
   for (const f of F) {
     syncModel(f);
     const glow = f.flash ? 0xff4020 : raging(f) && !f.rageUsed ? 0x550a05 : 0;
@@ -731,36 +835,18 @@ function resize() {
 addEventListener('resize', resize);
 addEventListener('orientationchange', () => setTimeout(resize, 300));
 
-/* ---------- input ---------- */
-const hold = { l: false, r: false, u: false, d: false, g: false };
-const tapT = {}, downT = {};
-function dirDown(k) {
-  hold[k] = true;
-  const now = performance.now();
-  if ((k === 'l' || k === 'r') && F.length) {
-    if (now - (tapT[k] || 0) < 260) dash(F[0], k === 'r' ? 1 : -1);
-    tapT[k] = now;
-  }
-  downT[k] = now;
-}
-function dirUp(k) {
-  if (!hold[k]) return;
-  hold[k] = false;
-  if ((k === 'u' || k === 'd') && performance.now() - downT[k] < 170 && F.length) sidestep(F[0], k === 'u' ? -1 : 1);
-}
-function readInput() {
-  const f = F[0], now = performance.now();
-  f.in.dir = (hold.r ? 1 : 0) - (hold.l ? 1 : 0);
-  f.in.jump = hold.u && now - downT.u >= 170;
-  f.in.crouch = hold.d && now - downT.d >= 90;
-  f.in.guard = hold.g;
-  f.in.block = hold.g || f.in.dir < 0;
-}
-function attack(b) { if (F.length && game.mode === 'fight') { readInput(); press(F[0], b); } }
+/* ---------- input devices ---------- */
+let usingPad = false;
+function showControls() { document.body.classList.toggle('touch', coarse && !usingPad && !pads().length); }
+addEventListener('gamepadconnected', e => { usingPad = true; showControls(); unlock(); banner('CONTROLLER CONNECTED', 1100); });
+addEventListener('gamepaddisconnected', () => { usingPad = pads().length > 0; showControls(); });
+addEventListener('touchstart', () => { document.body.classList.add('touch'); }, { passive: true });
+onKeys(e => { unlock(); if (e.code === 'Escape' || e.code === 'Enter' && !e.target.closest?.('button')) togglePause(); });
 
-/* joystick */
+/* touch stick and buttons */
 const stick = $('stick'), knob = $('knob');
-let sid = null, cur = {};
+let sid = null;
+function setDirs(n) { for (const k of ['l', 'r', 'u', 'd']) touchSet(B[k], !!n[k]); }
 function stickMove(e) {
   const r = stick.getBoundingClientRect();
   let x = e.clientX - (r.left + r.width / 2), y = e.clientY - (r.top + r.height / 2);
@@ -770,39 +856,65 @@ function stickMove(e) {
   const t = r.width * .14;
   setDirs({ l: x < -t, r: x > t, u: y < -t * 1.3, d: y > t * 1.3 });
 }
-function setDirs(n) { for (const k of ['l', 'r', 'u', 'd']) { if (n[k] && !cur[k]) dirDown(k); if (!n[k] && cur[k]) dirUp(k); cur[k] = !!n[k]; } }
 stick.addEventListener('pointerdown', e => { e.preventDefault(); sid = e.pointerId; stick.setPointerCapture(sid); stickMove(e); });
 stick.addEventListener('pointermove', e => { if (e.pointerId === sid) stickMove(e); });
 for (const ev of ['pointerup', 'pointercancel', 'lostpointercapture']) stick.addEventListener(ev, e => {
   if (e.pointerId !== sid) return; sid = null; knob.style.transform = ''; setDirs({});
 });
 document.querySelectorAll('[data-b]').forEach(el => {
-  const b = el.dataset.b;
-  el.addEventListener('pointerdown', e => {
-    e.preventDefault(); el.setPointerCapture(e.pointerId); el.classList.add('on');
-    if (b === 'guard') { hold.g = true; if (F.length) vanish(F[0]); } else attack(b);
-  });
-  for (const ev of ['pointerup', 'pointercancel', 'lostpointercapture']) el.addEventListener(ev, () => { el.classList.remove('on'); if (b === 'guard') hold.g = false; });
+  const bit = B[el.dataset.b];
+  el.addEventListener('pointerdown', e => { e.preventDefault(); el.setPointerCapture(e.pointerId); el.classList.add('on'); touchSet(bit, true); });
+  for (const ev of ['pointerup', 'pointercancel', 'lostpointercapture']) el.addEventListener(ev, () => { el.classList.remove('on'); touchSet(bit, false); });
 });
-const KEYS = { ArrowLeft: 'l', ArrowRight: 'r', ArrowUp: 'u', ArrowDown: 'd', a: 'l', d: 'r', w: 'u', s: 'd' };
-const BTN = { u: 'lp', i: 'rp', j: 'lk', k: 'rk', l: 'throw', o: 'power' };
-addEventListener('keydown', e => {
-  unlock(); if (e.repeat) return;
-  if (KEYS[e.key]) { e.preventDefault(); dirDown(KEYS[e.key]); }
-  else if (BTN[e.key]) attack(BTN[e.key]);
-  else if (e.key === ' ') { e.preventDefault(); hold.g = true; if (F.length) vanish(F[0]); }
-});
-addEventListener('keyup', e => { if (KEYS[e.key]) dirUp(KEYS[e.key]); if (e.key === ' ') hold.g = false; });
 document.addEventListener('gesturestart', e => e.preventDefault());
 document.addEventListener('contextmenu', e => e.preventDefault());
-document.addEventListener('dblclick', e => e.preventDefault());
 document.addEventListener('touchend', unlock);
 document.addEventListener('pointerdown', unlock);
+
+/* full screen (PC, Android, iPad) */
+const root = document.documentElement;
+const fsOn = () => document.fullscreenElement || document.webkitFullscreenElement;
+const fsCan = !!(root.requestFullscreen || root.webkitRequestFullscreen);
+function toggleFull() {
+  if (!fsCan) return;
+  const r = fsOn() ? (document.exitFullscreen || document.webkitExitFullscreen).call(document) : (root.requestFullscreen || root.webkitRequestFullscreen).call(root);
+  r?.catch?.(() => banner('CLICK WITH THE MOUSE FOR FULL SCREEN', 1800));
+}
+document.querySelectorAll('.fs').forEach(b => { b.hidden = !fsCan; b.onclick = toggleFull; });
+addEventListener('dblclick', e => { e.preventDefault(); if (!coarse && e.target === $('c')) toggleFull(); });
+document.addEventListener('fullscreenchange', () => setTimeout(resize, 100));
+
+/* controller in menus: d-pad moves, A selects, B goes back, Start pauses */
+let focusEl = null;
+function menuPad() {
+  const n = padNav();
+  if (n.start) return togglePause();
+  const scr = [...document.querySelectorAll('.screen')].find(x => !x.hidden);
+  if (!scr) { focusEl?.classList.remove('gp'); focusEl = null; return; }
+  if (!usingPad && (n.up || n.down || n.left || n.right || n.a)) { usingPad = true; showControls(); }
+  if (!usingPad) return;
+  const list = [...scr.querySelectorAll('button')].filter(x => x.offsetParent);
+  const set = el => { focusEl?.classList.remove('gp'); focusEl = el; el?.classList.add('gp'); el?.scrollIntoView({ block: 'nearest' }); };
+  if (!list.includes(focusEl) || !focusEl.classList.contains('gp')) set(scr.querySelector('.go') && !scr.querySelector('.go').hidden ? scr.querySelector('.go') : list[0]);
+  const dx = n.right ? 1 : n.left ? -1 : 0, dy = n.down ? 1 : n.up ? -1 : 0;
+  if ((dx || dy) && focusEl) {
+    const c = el => { const r = el.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; };
+    const [x, y] = c(focusEl);
+    let best = null, score = 1e9;
+    for (const el of list) {
+      const [ex, ey] = c(el), along = (ex - x) * dx + (ey - y) * dy, side = Math.abs((ex - x) * dy) + Math.abs((ey - y) * dx);
+      if (along > 8 && along + side * 2.5 < score) { score = along + side * 2.5; best = el; }
+    }
+    if (best) set(best);
+  }
+  if (n.a) focusEl?.click();
+  if (n.b) scr.querySelector('.backbtn')?.click();
+}
 
 /* ---------- menus ---------- */
 function show(id) {
   document.querySelectorAll('.screen').forEach(s => s.hidden = s.id !== id);
-  $('ui').hidden = id === 'menu' || id === 'over' || id === 'help';
+  $('ui').hidden = !(id === null || id === 'paused');
 }
 function renderRoster() {
   $('roster').innerHTML = ROSTER.map((c, i) => `<button class="card${i === game.p1 ? ' sel' : ''}" data-i="${i}" style="--c:#${c.top === 0x24182e ? '9b4dff' : c.top.toString(16).padStart(6, '0')}"><b>${c.name}</b><span>${c.style}</span></button>`).join('');
@@ -811,26 +923,58 @@ function renderRoster() {
 function preview() { game.p2 = (game.p1 + 1) % ROSTER.length; setStage(STAGES[Math.max(0, stagePick - 1)].id); spawn(); game.mode = 'menu'; }
 $('stage').onclick = () => { stagePick = (stagePick + 1) % (STAGES.length + 1); $('stage').textContent = 'Stage: ' + (stagePick ? STAGES[stagePick - 1].name : 'Random'); preview(); };
 $('how').onclick = () => show('help');
+function togglePause() {
+  if (!$('paused').hidden) { paused = false; show(null); }
+  else if (playing() && $('ui').hidden === false) { paused = !online.on; $('resume').textContent = 'Resume'; $('pausetitle').textContent = online.on ? 'MENU' : 'PAUSED'; show('paused'); }
+}
+/* two players on one computer */
+function renderP2() {
+  $('roster2').innerHTML = ROSTER.map((c, i) => `<button class="card${i === game.p2 ? ' sel' : ''}" data-j="${i}" style="--c:#${c.top === 0x24182e ? '9b4dff' : c.top.toString(16).padStart(6, '0')}"><b>${c.name}</b><span>${c.style}</span></button>`).join('');
+  $('roster2').querySelectorAll('button').forEach(b => b.onclick = () => { game.p2 = +b.dataset.j; const at = b.dataset.j; renderP2(); spawn(); focusEl = null; $('roster2').children[at].focus(); });
+  const n = pads().length;
+  $('padinfo').textContent = n >= 2 ? 'Two controllers found: one each.' : n === 1 ? 'One controller found: it is Player 2. Player 1 uses the keyboard.' : 'No controller seen yet (press a button on it). Both can share the keyboard.';
+}
+$('versus').onclick = () => { game.duo = true; game.practice = false; renderP2(); spawn(); show('duo'); };
+addEventListener('gamepadconnected', () => { if (!$('duo').hidden) renderP2(); });
+$('duogo').onclick = () => { unlock(); game.duo = true; game.practice = false; startMatch(); };
+/* online */
+$('net').onclick = () => { game.duo = false; $('netmsg').textContent = ''; $('roomcode').textContent = ''; $('share').hidden = true; show('online'); };
+$('create').onclick = () => { unlock(); online.host = true; online.match = 0; $('roomcode').textContent = ''; link.host(); };
+$('join').onclick = () => { unlock(); online.host = false; online.match = 0; $('roomcode').textContent = ''; $('share').hidden = true; link.join($('code').value); };
+$('share').onclick = () => {
+  const url = location.origin + location.pathname + '?room=' + $('roomcode').textContent;
+  if (navigator.share) navigator.share({ title: 'Fight me in Iron Ring', url }).catch(() => {});
+  else navigator.clipboard?.writeText(url).then(() => $('netmsg').textContent = 'Link copied. Send it to your friend.');
+};
+$('duoback').onclick = $('netback').onclick = () => { online.on = false; online.host = false; link.close(); game.duo = false; show('menu'); preview(); };
 $('back').onclick = () => show('menu');
 document.querySelectorAll('[data-d]').forEach(b => b.onclick = () => {
   game.diff = +b.dataset.d;
   document.querySelectorAll('[data-d]').forEach(x => x.classList.toggle('sel', x === b));
 });
 function go(practice) {
-  unlock(); game.practice = practice;
+  unlock(); game.practice = practice; game.duo = false;
   const others = ROSTER.map((_, i) => i).filter(i => i !== game.p1);
   game.p2 = others[Math.random() * others.length | 0];
   startMatch();
 }
 $('fight').onclick = () => go(false);
 $('practice').onclick = () => go(true);
-$('again').onclick = () => startMatch();
-$('tomenu').onclick = $('quit').onclick = () => { timers = []; paused = false; wins = [0, 0]; show('menu'); preview(); };
-$('pause').onclick = () => { paused = true; show('paused'); };
+$('again').onclick = () => {
+  if (!online.on) return startMatch();
+  if (online.host) hostStart(); else { link.send({ t: 'again' }); $('result').textContent = 'Waiting for host…'; }
+};
+$('tomenu').onclick = $('quit').onclick = () => {
+  if (online.on) { link.send({ t: 'bye' }); online.on = false; online.host = false; link.close(); }
+  game.duo = false; timers = []; paused = false; wins = [0, 0]; show('menu'); preview();
+};
+$('pause').onclick = togglePause;
 $('resume').onclick = () => { paused = false; show(null); };
 $('mute').onclick = () => { muted = !muted; $('mute').textContent = muted ? 'Sound: Off' : 'Sound: On'; };
-document.addEventListener('visibilitychange', () => { if (document.hidden && (game.mode === 'fight' || game.mode === 'intro')) { paused = true; show('paused'); } });
+document.addEventListener('visibilitychange', () => { if (document.hidden && !online.on && (game.mode === 'fight' || game.mode === 'intro')) { paused = true; show('paused'); } });
 
-resize(); renderRoster(); show('menu'); preview();
+resize(); renderRoster(); showControls(); show('menu'); preview();
+const invite = new URLSearchParams(location.search).get('room');
+if (invite) { $('code').value = invite.toUpperCase().slice(0, 5); show('online'); $('netmsg').textContent = 'Pick Join to enter your friend\'s room.'; }
 requestAnimationFrame(frame);
-window.__g = { game, setStage, startMove, get shots() { return shots; }, freeze: v => paused = v, get F() { return F; }, press, wins: () => wins };
+window.__g = { game, online, link, get frameNo() { return online.frame; }, setStage, startMove, get shots() { return shots; }, freeze: v => paused = v, get F() { return F; }, press, wins: () => wins };
