@@ -1,6 +1,6 @@
 /* online play: peer-to-peer (PeerJS) lockstep. both sides run the same game and only swap button presses */
 import { Peer } from 'peerjs';
-const PREFIX = 'ironring-v1-';
+const PREFIX = 'ironring-v2-';
 const ABC = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 export function createLink(h) {
   let peer = null, conn = null, timer = null, heard = 0;

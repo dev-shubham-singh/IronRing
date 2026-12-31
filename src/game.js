@@ -71,7 +71,7 @@ function blend(f, target, t) {
 function makeFighter(c, side, alt) {
   const m = buildModel(c, alt);
   scene.add(m.root);
-  return { c, m, side, from: P({}), tr: null, prev: 0, clk: 0, tapF: {}, downF: {}, x: side ? 1.4 : -1.4, z: 0, y: 0, vy: 0, vx: 0, vz: 0, ang: side ? Math.PI : 0,
+  return { c, m, side, from: P({}), tr: null, chain: 0, taken: 0, takenDmg: 0, calm: 0, safe: 0, protect: false, prev: 0, clk: 0, tapF: {}, downF: {}, x: side ? 1.4 : -1.4, z: 0, y: 0, vy: 0, vx: 0, vz: 0, ang: side ? Math.PI : 0,
     hp: c.hp, state: 'idle', t: 0, move: null, landed: false, queued: null, stun: 0, combo: 0, comboDmg: 0,
     pose: P({}), vel: {}, meter: 30, flash: 0, rageUsed: false, walk: 0,
     in: { dir: 0, crouch: false, jump: false, block: false } };
@@ -84,7 +84,10 @@ const free = f => f.state === 'idle' || f.state === 'crouch' || f.state === 'blo
 const raging = f => f.hp > 0 && f.hp < f.c.hp * .28;
 function setState(f, s) { f.state = s; f.t = 0; }
 
-function startMove(f, name) {
+const MAX_CHAIN = 3, MAX_HITS = 6; // longest attack string, and most hits one player can take in a row
+function startMove(f, name, chained) {
+  f.chain = chained ? f.chain + 1 : 1;
+  f.safe = Math.min(f.safe, 8); // attacking gives up wake-up protection
   for (const k of ['spin', 'flip']) f.pose[k] -= Math.round(f.pose[k] / (Math.PI * 2)) * Math.PI * 2;
   f.from = Object.assign({}, f.pose);
   f.move = name; f.landed = false; f.queued = null; setState(f, 'attack'); sfx.swing();
@@ -148,7 +151,7 @@ function dash(f, d) {
 }
 const dist = (a, b) => Math.hypot(b.x - a.x, b.z - a.z);
 function tryThrow(f, o) {
-  if (dist(f, o) < 1.25 && (free(o) || o.state === 'dash') && !o.in.crouch && o.y === 0) {
+  if (dist(f, o) < 1.25 && !o.safe && (free(o) || o.state === 'dash') && !o.in.crouch && o.y === 0) {
     setState(f, 'throwing'); setState(o, 'thrown');
   } else { f.move = 'lp'; setState(f, 'whiff'); }
 }
@@ -181,6 +184,7 @@ function resolveHit(a, d) {
 
 /* one place for every hit: fists, kicks and elemental attacks */
 function applyHit(a, d, mv, c, s, hx, hy, hz, unblockable) {
+  if (d.safe > 0 || d.protect) return;
   const canBlock = free(d) && d.y === 0 && d.in.block;
   const blocked = canBlock && !unblockable && (mv.h === 'any' || (mv.h === 'low' ? d.in.crouch : !d.in.crouch));
   if (blocked) {
@@ -208,13 +212,18 @@ function applyHit(a, d, mv, c, s, hx, hy, hz, unblockable) {
   d.flash = 6; d.move = null; d.queued = null;
   for (const k of ['lean', 'head', 'twist']) d.vel[k] = (d.vel[k] || 0) + (k === 'twist' ? (Math.random() - .5) * .5 : .17);
 
-  if (mv.launch || mv.knock || airborne || d.hp <= 0 || d.y > 0) {
+  d.taken++; d.takenDmg += dmg; d.calm = 0;
+  if (d.hp > 0 && (d.taken >= MAX_HITS || d.takenDmg >= d.c.hp * .3)) {
+    // combo break: knocked clear, untouchable until back on their feet
+    setState(d, 'air'); d.protect = true; d.vy = .1; d.vx = c * .09; d.vz = s * .09;
+    burst(d.x, 1.1, d.z, 0x6fd8ff, 2.2); banner('COMBO BREAK!', 600);
+  } else if (mv.launch || mv.knock || airborne || d.hp <= 0 || d.y > 0) {
     setState(d, 'air');
     d.vy = mv.launch && !airborne ? mv.launch : mv.knock ? .1 : d.hp <= 0 ? .11 : .075 - Math.min(a.combo, 6) * .006;
     const k = mv.launch && !airborne ? .025 : airborne ? .045 : mv.push * .35;
     d.vx = c * k; d.vz = s * k;
   } else {
-    setState(d, 'hit'); d.stun = mv.stun; d.vx = c * mv.push; d.vz = s * mv.push;
+    setState(d, 'hit'); d.stun = Math.max(10, mv.stun - (d.taken - 1) * 3); d.vx = c * mv.push; d.vz = s * mv.push;
   }
   if (d.hp <= 0) { slow = 90; endRound(a.side); }
 }
@@ -338,6 +347,9 @@ function update(f) {
   f.t++;
   if (f.flash) f.flash--;
   if (f.comboShow) f.comboShow--;
+  if (f.safe > 0) f.safe--;
+  if (free(f) || f.state === 'dash' || f.state === 'step' || f.state === 'jump') { if (++f.calm > 30) f.taken = f.takenDmg = 0; }
+  else f.calm = 0;
   if (game.mode === 'fight') f.meter = Math.min(100, f.meter + (game.practice && f.side === 0 ? 1 : .07));
   if (game.practice && f.side === 1 && f.regen !== undefined && --f.regen <= 0) f.hp = f.c.hp;
 
@@ -407,7 +419,7 @@ function update(f) {
       }
     }
     if (f.state === 'attack') {
-      if (f.queued && f.t >= lastHit + mv.a && (CANCEL[f.move] || []).includes(f.queued)) { f.y = 0; startMove(f, f.queued); }
+      if (f.queued && f.chain < MAX_CHAIN && f.t >= lastHit + mv.a && (CANCEL[f.move] || []).includes(f.queued)) { f.y = 0; startMove(f, f.queued, true); }
       else if (f.t >= end) { f.y = 0; setState(f, 'idle'); }
     }
   } else if (f.state === 'jump') {
@@ -448,7 +460,7 @@ function update(f) {
   } else if (f.state === 'down') {
     target = POSES.down; rate = .35; f.x += f.vx; f.z += f.vz; f.vx *= .85; f.vz *= .85;
     if (f.t > 38 && f.hp > 0) { setState(f, 'getup'); o.combo = 0; o.comboDmg = 0; }
-  } else if (f.state === 'getup') { target = POSES.crouch; rate = .14; if (f.t > 24) setState(f, 'idle'); }
+  } else if (f.state === 'getup') { target = POSES.crouch; rate = .14; if (f.t > 24) { setState(f, 'idle'); f.safe = 45; f.protect = false; f.taken = f.takenDmg = 0; } }
   else if (f.state === 'throwing') {
     target = f.t < 16 ? POSES.throwA : POSES.throwB; rate = .25;
     if (f.t === 34) {
@@ -822,7 +834,7 @@ function frame(now) {
   }
   for (const f of F) {
     syncModel(f);
-    const glow = f.flash ? 0xff4020 : raging(f) && !f.rageUsed ? 0x550a05 : 0;
+    const glow = f.flash ? 0xff4020 : (f.safe || f.protect) && Math.floor(now / 90) % 2 ? 0x2a5a99 : raging(f) && !f.rageUsed ? 0x550a05 : 0;
     f.m.mats.forEach(m => m.emissive.setHex(glow));
   }
   updateCamera(); hud();
